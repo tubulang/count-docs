@@ -30,8 +30,74 @@ const defaultTsCompilerOptions = {
 function hasValidJSDoc(comments) {
     if (!comments || comments.length === 0) { return false; }
     // TS 的 comments 仅在存在 /** */ 时才会出现
+    // 放宽条件：只要有注释数组就算有文档
     return true;
 }
+
+/**
+ * 从 TypeScript 符号的声明节点直接检查是否有 JSDoc 注释
+ * 放宽条件：只要检测到 JSDoc 格式的注释（以 /** 开头）就算有文档
+ */
+function hasJSDocFromNode(symbol, checker) {
+    if (!symbol || !symbol.declarations || symbol.declarations.length === 0) {
+        return false;
+    }
+    
+    // 检查所有声明节点
+    for (const declaration of symbol.declarations) {
+        // 跳过导出声明本身，查找实际的声明节点
+        if (ts.isExportDeclaration(declaration) || ts.isExportSpecifier(declaration)) {
+            continue;
+        }
+        
+        let node = declaration;
+        
+        // 处理 export 和定义在同一行的情况
+        // 对于 VariableDeclaration（export const/let/var），注释在 VariableStatement 上
+        if (ts.isVariableDeclaration(node)) {
+            let parent = node.parent;
+            // 向上查找 VariableStatement
+            while (parent && !ts.isVariableStatement(parent)) {
+                parent = parent.parent;
+            }
+            if (parent && ts.isVariableStatement(parent)) {
+                // 检查 VariableStatement 是否有 export 修饰符
+                if (parent.modifiers && parent.modifiers.some(m => m.kind === ts.SyntaxKind.ExportKeyword)) {
+                    node = parent; // 使用 VariableStatement 来检查注释
+                }
+            }
+        }
+        
+        // 使用 TypeScript 的工具函数获取 JSDoc 标签
+        const jsDocTags = ts.getJSDocTags(node);
+        // 如果有 JSDoc 标签，认为有文档
+        if (jsDocTags && jsDocTags.length > 0) {
+            return true;
+        }
+        
+        // 检查节点的注释
+        const sourceFile = node.getSourceFile();
+        const fullText = sourceFile.getFullText();
+        // 使用 getFullStart() 来包含节点前的所有空白和注释
+        const nodeStart = node.getFullStart();
+        
+        // 查找节点前的注释
+        const comments = ts.getLeadingCommentRanges(fullText, nodeStart);
+        if (comments) {
+            for (const comment of comments) {
+                const commentText = fullText.substring(comment.pos, comment.end);
+                // 放宽条件：只要是 /** ... */ 格式的注释就算有文档
+                if (comment.kind === ts.SyntaxKind.MultiLineCommentTrivia && 
+                    commentText.trim().startsWith('/**')) {
+                    return true;
+                }
+            }
+        }
+    }
+    
+    return false;
+}
+
 // V12 变更: Babel 的 JSDoc 检查
 function hasValidJSDocBabel(node) {
     const comments = node?.leadingComments;
@@ -246,8 +312,12 @@ async function parseTsFile(filePath, results) {
 
             const typeOnlyExport = isTypeOnlyExportSymbol(symbol);
 
+            // 放宽条件：同时检查 TypeScript API 返回的注释和从 AST 节点直接读取的注释
+            // 只要任一方法检测到 JSDoc 注释就算有文档
             const comments = targetSymbol.getDocumentationComment(checker);
-            const hasDocs = hasValidJSDoc(comments);
+            const hasDocsFromComment = hasValidJSDoc(comments);
+            const hasDocsFromNode = hasJSDocFromNode(targetSymbol, checker);
+            const hasDocs = hasDocsFromComment || hasDocsFromNode;
             
             // 检查它是什么类型的导出
             const isValue = !typeOnlyExport && (targetSymbol.flags & ts.SymbolFlags.Value); // Class, Function, Var
